@@ -5,14 +5,16 @@
     [clojure.data]
     [clojure.edn :as edn]
     [clojure.string :as str]
-    [clojure.java.io :as io]
     #?(:clj [dbval.inline :refer [update]])
     [dbval.lru :as lru]
     [dbval.util :as util]
     [me.tonsky.persistent-sorted-set :as set]
     [me.tonsky.persistent-sorted-set.arrays :as arrays]
     [taoensso.nippy :as nippy]
-    [com.yetanalytics.squuid :as squuid])
+    [com.yetanalytics.squuid :as squuid]
+    [schael.db :as sdb]
+    [schael.store :as store]
+    [schael.types :as stypes])
   #?(:clj (:import clojure.lang.IFn$OOL))
   #?(:cljs (:require-macros [dbval.db :refer [case-tree combine-cmp defn+ defcomp defrecord-updatable int-compare validate-attr validate-val]]))
   (:refer-clojure :exclude [seqable? #?(:clj update)]))
@@ -956,86 +958,68 @@
           :aevt)
         :eavt))))
 
-(defn- sqlite-jdbc-url
-  "Builds a full SQLite JDBC URL with optional pragmas."
-  [db-file {:keys [busy-timeout-ms foreign-keys? wal? read-only? mmap-size sync]
-            :or   {busy-timeout-ms 5000
-                   foreign-keys?   true
-                   wal?            true
-                   read-only?      false
-                   sync            "NORMAL"}}]
-  (let [params (cond-> {"busy_timeout" busy-timeout-ms
-                        "foreign_keys" (if foreign-keys? "on" "off")
-                        "synchronous"  (str sync)}
-                 wal?       (assoc "journal_mode" "WAL")
-                 read-only? (assoc "mode" "ro")
-                 mmap-size  (assoc "mmap_size" mmap-size))
-        qs     (->> params
-                    (map (fn [[k v]] (str k "=" v)))
-                    (str/join "&"))]
-    (str "jdbc:sqlite:" db-file (when (seq qs) (str "?" qs)))))
+(defn- bytes-compare
+  "Unsigned lexicographic comparison of two byte arrays."
+  [^bytes a ^bytes b]
+  (java.util.Arrays/compareUnsigned a b))
 
-(defn ^java.sql.Connection get-sqlite-connection
-  "Returns a java.sql.Connection for the given SQLite file.
-   Caller must close the connection manually."
-  [{:keys [db-file opts]}]
-  ;; explicitly load the driver class
-  (java.lang.Class/forName "org.sqlite.JDBC")
-  (let [^String url (sqlite-jdbc-url db-file opts)
-        conn (java.sql.DriverManager/getConnection url)]
-    (.setAutoCommit conn false)
-    conn))
+(def ^:private ^java.util.Comparator bytes-comparator
+  (reify java.util.Comparator
+    (compare [_ a b]
+      (java.util.Arrays/compareUnsigned ^bytes a ^bytes b))))
+
+(defn- merge-byte-seqs
+  "Merge two sorted seqs of byte arrays, deduplicating equal keys."
+  [s1 s2 cmp]
+  (lazy-seq
+    (cond
+      (empty? s1) (seq s2)
+      (empty? s2) (seq s1)
+      :else
+      (let [a (first s1) b (first s2)
+            c (long (cmp a b))]
+        (cond
+          (neg? c) (cons a (merge-byte-seqs (rest s1) s2 cmp))
+          (pos? c) (cons b (merge-byte-seqs s1 (rest s2) cmp))
+          :else    (cons a (merge-byte-seqs (rest s1) (rest s2) cmp)))))))
+
+(defn- new-pending-writes
+  "Create a new mutable TreeSet for buffering writes during a transaction."
+  ^java.util.TreeSet []
+  (java.util.TreeSet. bytes-comparator))
 
 (defn slice
   [{:keys [db ^bytes begin ^bytes end reverse]}]
-  (reify java.lang.Iterable
-    (iterator [_]
-      (let [^java.sql.Connection conn (:conn db)
-            ^java.sql.PreparedStatement stmt
-            (.prepareStatement conn
-                               (str "select k from dbval where k >= ? and k < ?"
-                                    (when reverse
-                                      " order by k desc"))
-                               java.sql.ResultSet/TYPE_FORWARD_ONLY
-                               java.sql.ResultSet/CONCUR_READ_ONLY)
-            _ (.setBytes stmt 1 begin)
-            _ (.setBytes stmt 2 end)
-            _ (.setFetchSize ^java.sql.Statement stmt 1000) ; hint (SQLite may ignore)
-            ^java.sql.ResultSet rs (.executeQuery stmt)
-
-            next-val (atom nil)
-            advanced (atom false)
-            closed   (atom false)
-            close!   (fn []
-                       (when-not @closed
-                         (reset! closed true)
-                         (try (.close rs)   (catch Throwable _))
-                         (try (.close stmt) (catch Throwable _))
-                         ))
-            advance! (fn []
-                       (when-not @closed
-                         (if (.next rs)
-                           (do (reset! next-val (.getBytes rs "k")) true)
-                           (do (reset! next-val nil) (close!) false))))]
-
-        (reify java.util.Iterator
-          (hasNext [this]
-            (or @advanced
-                (reset! advanced
-                        (boolean (advance!)))))
-          (next [_]
-            (let [ok (or @advanced (advance!))]
-              (when-not ok
-                (throw (java.util.NoSuchElementException.)))
-              (let [v @next-val]
-                (reset! advanced false)
-                (reset! next-val nil)
-                v)))
-          (remove [_]
-            (throw (UnsupportedOperationException. "remove not supported"))))))))
+  (let [store-keys (map :key (sdb/db-scan (:schael-db db) begin end
+                                          (when reverse {:reverse true})))
+        ^java.util.TreeSet pending (:pending-writes db)
+        cmp        (if reverse
+                     (fn [a b] (- (bytes-compare a b)))
+                     bytes-compare)
+        all-keys   (if pending
+                     (let [in-range (seq (if reverse
+                                           (-> pending
+                                               (.subSet begin true end false)
+                                               .descendingSet)
+                                           (.subSet pending begin true end false)))]
+                       (if in-range
+                         (merge-byte-seqs store-keys in-range cmp)
+                         store-keys))
+                     store-keys)]
+    (reify java.lang.Iterable
+      (iterator [_]
+        (let [iter (volatile! (seq all-keys))]
+          (reify java.util.Iterator
+            (hasNext [_] (boolean (seq @iter)))
+            (next [_]
+              (if-let [s (seq @iter)]
+                (let [entry (first s)]
+                  (vswap! iter rest)
+                  entry)
+                (throw (java.util.NoSuchElementException.))))))))))
 
 (defrecord-updatable DB [schema max-tx rschema pull-patterns pull-attrs hash
-                         #?@(:clj [db-file conn])]
+                         #?@(:clj [schael-db])]
   #?@(:cljs
       [IHash                (-hash  [db]        (hash-db db))
        IEquiv               (-equiv [db other]  (equiv-db db other))
@@ -1417,20 +1401,6 @@
             (when (= :db.cardinality/many (:db/cardinality (get schema attr)))
               (util/raise a " :db/tupleAttrs can't depend on :db.cardinality/many attribute: " attr ex-data))))))))
 
-(defn execute-sql!
-  "Executes a single SQL statement using the given java.sql.Connection.
-   Returns true if the statement returned a ResultSet, or false for an update/count.
-   Example:
-     (execute-sql! conn \"create table if not exists users (id integer primary key, name text)\")"
-  [^java.sql.Connection conn ^String sql]
-  (with-open [stmt (.createStatement conn)]
-    (.execute ^java.sql.Statement stmt sql)))
-
-(defn create-table!
-  [^java.sql.Connection conn]
-  ;; Create a table
-  (execute-sql! conn "create table if not exists dbval (k blob not null, primary key(k)) WITHOUT ROWID;"))
-
 (defn q-max-tx
   [db]
   (let [[begin end] (tuple-range "teav")
@@ -1447,27 +1417,19 @@
 (defn ^DB empty-db [schema opts]
   {:pre [(or (nil? schema) (map? schema))]}
   (validate-schema schema)
-  (let [db-file (or (:db-file opts)
-                    (.getCanonicalPath
-                     (java.io.File/createTempFile (str (random-uuid))
-                                                  ".db")))
-        _ (io/make-parents db-file)
-        ;; TODO: consider how to close the connection:
-        conn ^java.sql.Connection (get-sqlite-connection {:db-file db-file})
-        _ (create-table! conn)
-        _ (.commit conn)
+  (let [object-store (or (:object-store opts) (store/mem-store))
+        root-path    (or (:root-path opts) (str "schaeldb-" (random-uuid)))
+        schael-db    (sdb/open-db object-store root-path
+                                  {:wal-flush-bytes (* 16 1024 1024)})
         db (map->DB
             {:schema        schema
              :max-tx        tx0
              :rschema       (rschema (merge implicit-schema schema))
-             :db-file       db-file
-             :conn          conn
+             :schael-db     schael-db
              :pull-patterns (lru/cache 100)
              :pull-attrs    (lru/cache 100)
              :hash          (atom 0)})]
-    (assoc db
-           :max-tx
-           (q-max-tx db))))
+    (assoc db :max-tx (q-max-tx db))))
 
 (defrecord TxReport [db-before db-after tx-data tempids tx-meta])
 
@@ -2125,17 +2087,12 @@
          false))
 
 (defn set-add!
-  [db stmt tuple]
-  (try
-    (.setBytes ^java.sql.PreparedStatement stmt
-               1
-               (pack tuple))
-    (.addBatch ^java.sql.PreparedStatement stmt)
-    (catch Exception e
-      (throw (ex-info "set-add! failed"
-                      {:tuple tuple}
-                      e))))
-  db)
+  [db _stmt tuple]
+  (let [^java.util.TreeSet ts (or (:pending-writes db) (new-pending-writes))]
+    (.add ts (pack tuple))
+    (if (:pending-writes db)
+      db
+      (assoc db :pending-writes ts))))
 
 (defn all-tuples
   "Returns a reducible of all tuples stored in the dbval table.
@@ -2145,39 +2102,30 @@
   [db]
   (reify clojure.lang.IReduceInit
     (reduce [_ rf init]
-      (let [conn ^java.sql.Connection (:conn db)]
-        (with-open [stmt (.prepareStatement conn "SELECT k FROM dbval ORDER BY k")
-                    rs (.executeQuery stmt)]
-          (loop [state init]
-            (if (or (reduced? state) (not (.next rs)))
-              (unreduced state)
-              (recur (rf state (vec (tuple-from-bytes (.getBytes rs "k"))))))))))))
+      (reduce (fn [state {:keys [key]}]
+                (rf state (vec (tuple-from-bytes key))))
+              init
+              (sdb/db-scan (:schael-db db))))))
 
 (defn with-datom [db ^Datom datom]
   (validate-datom db datom)
-  (let [conn ^java.sql.Connection (:conn db)
-        stmt ^java.sql.PreparedStatement (.prepareStatement
-                                           conn
-                                           "INSERT OR IGNORE INTO dbval (k) VALUES (?)")
-        indexing? (indexing? db (.-a datom))
+  (let [indexing? (indexing? db (.-a datom))
         db (if (datom-added datom)
              (-> db
-                 (set-add! stmt (datom-tuple db :eavt datom))
-                 (set-add! stmt (datom-tuple db :aevt datom))
-                 (cond-> indexing? (set-add! stmt (datom-tuple db :avet datom)))
-                 (set-add! stmt (datom-tuple db :teav datom))
+                 (set-add! nil (datom-tuple db :eavt datom))
+                 (set-add! nil (datom-tuple db :aevt datom))
+                 (cond-> indexing? (set-add! nil (datom-tuple db :avet datom)))
+                 (set-add! nil (datom-tuple db :teav datom))
                  (assoc :hash (atom 0)))
              (if-some [removing (some-> (fsearch db [(.-e datom) (.-a datom) (.-v datom)])
                                         (retract-datom (:tx datom)))]
                (-> db
-                   (set-add! stmt (datom-tuple db :eavt removing))
-                   (set-add! stmt (datom-tuple db :aevt removing))
-                   (cond-> indexing? (set-add! stmt (datom-tuple db :avet removing)))
-                   (set-add! stmt (datom-tuple db :teav removing))
+                   (set-add! nil (datom-tuple db :eavt removing))
+                   (set-add! nil (datom-tuple db :aevt removing))
+                   (cond-> indexing? (set-add! nil (datom-tuple db :avet removing)))
+                   (set-add! nil (datom-tuple db :teav removing))
                    (assoc :hash (atom 0)))
                db))]
-    (.executeBatch stmt)
-    (.close stmt)
     db))
 
 (defn- queue-tuple [queue tuple idx db e a v]
@@ -2400,17 +2348,8 @@
 
 #?(:clj
    (defn- rollback-report!
-     "Rolls the JDBC connection back to the transaction start before a retry.
-      Ensures tuple writes and schema mutations are cleared prior to re-running."
      [report]
-     (when-let [conn (some-> report :db-after :conn)]
-       (try
-         (.rollback ^java.sql.Connection conn)
-         (.setAutoCommit ^java.sql.Connection conn false)
-         (catch Throwable t
-           (throw (ex-info "Failed to rollback transaction for retry"
-                           {:error :transact/retry}
-                           t))))))
+     nil)
    :cljs
    (defn ^:private rollback-report!
      "No-op placeholder for CLJS where transactions are in-memory."
@@ -2688,27 +2627,19 @@
         (util/raise "Bad entity type at " entity ", expected map or vector"
           {:error :transact/syntax, :tx-data entity})))))
 
-(defmacro with-transaction
-  "Run BODY within a JDBC transaction on CONN.
-   - If CONN is already in a transaction (autocommit=false), just join it.
-   - If autocommit=true, disable it, start a transaction, and commit/rollback at the end."
-  [^java.sql.Connection conn & body]
-  `(let [was-auto?# (.getAutoCommit ~conn)]
-     (if-not was-auto?#
-       ;; Already inside a transaction — just run the body
-       (do ~@body)
-       ;; Start and manage a new transaction
-       (do
-         (.setAutoCommit ~conn false)
-         (try
-           (let [res# (do ~@body)]
-             (.commit ~conn)
-             res#)
-           (catch Throwable t#
-             (try (.rollback ~conn) (catch Throwable _#))
-             (throw t#))
-           (finally
-             (.setAutoCommit ~conn true)))))))
+(def ^:private ^bytes empty-value (byte-array 0))
+
+(defn- flush-pending-writes!
+  "Flush buffered writes to the Schael store and remove :pending-writes from db."
+  [db]
+  (let [schael-db (:schael-db db)
+        writes    (:pending-writes db)]
+    (when (seq writes)
+      (sdb/db-write-batch schael-db
+                          (mapv (fn [^bytes k]
+                                  (stypes/row-entry k (stypes/value-entry empty-value) 0))
+                                writes)))
+    (dissoc db :pending-writes)))
 
 (defn transact-tx-data [report es]
   (when-not (or
@@ -2725,16 +2656,8 @@
         {:keys [tx-data id-map]} (assign-entity-ids (:db-before report') es)
         ;; Pre-populate tempids with the tempid -> UUID mapping
         report'' (update report' :tempids merge id-map)
-        conn ^java.sql.Connection (:conn (:db-after report''))]
-    (try
-      (let [result (with-transaction conn
-                     (transact-tx-data-impl report'' tx-data))]
-        (.commit conn)
-        ;; Add :tx field with the transaction UUID
-        (assoc result :tx tx-id))
-      (catch Throwable t
-        (try
-          (.rollback conn)
-          (.setAutoCommit conn false)
-          (catch Throwable _))
-        (throw t)))))
+        result   (transact-tx-data-impl report'' tx-data)]
+    ;; Flush buffered writes to the store only after successful validation
+    (-> result
+        (update :db-after flush-pending-writes!)
+        (assoc :tx tx-id))))
