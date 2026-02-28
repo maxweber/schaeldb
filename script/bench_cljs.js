@@ -7,6 +7,6 @@ global.performance = {
        }
 }
 
-require("../target/dbval.js");
+require("../target/schaeldb.js");
 
-dbval.bench.dbval._main(...process.argv.slice(2));
+schaeldb.bench.schaeldb._main(...process.argv.slice(2));

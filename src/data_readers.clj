@@ -1,2 +1,2 @@
-{dbval/Datom dbval.db/datom-from-reader
- dbval/DB    dbval.db/db-from-reader}
+{schaeldb/Datom schaeldb.db/datom-from-reader
+ schaeldb/DB    schaeldb.db/db-from-reader}
